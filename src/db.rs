@@ -1,5 +1,5 @@
 use percent_encoding::{percent_encode, NON_ALPHANUMERIC};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbErr};
 use tracing::info;
 
 const MIGRATIONS: &[&str] = &[
@@ -22,20 +22,21 @@ pub async fn init_db(dsn: &str) -> DatabaseConnection {
         .await
         .expect("Failed to connect sea-orm");
 
-    run_migrations(&db).await;
+    run_migrations(&db)
+        .await
+        .expect("Database migration failed");
 
     db.ping().await.expect("Failed to ping database");
     info!("Database connected successfully");
     db
 }
 
-async fn run_migrations(db: &DatabaseConnection) {
-    for (i, sql) in MIGRATIONS.iter().enumerate() {
-        db.execute_unprepared(sql)
-            .await
-            .unwrap_or_else(|e| panic!("Migration {} failed: {}", i + 1, e));
+pub(crate) async fn run_migrations(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    for sql in MIGRATIONS {
+        db.execute_unprepared(sql).await?;
     }
     info!("Database migration complete");
+    Ok(())
 }
 
 fn to_postgres_url(dsn: &str) -> String {
@@ -71,55 +72,40 @@ fn to_postgres_url(dsn: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{EntityTrait, TransactionTrait};
+
     use super::*;
+    use crate::entities::{live_room, user};
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL and YANTUBE_TEST_DATABASE_URL"]
-    async fn bundled_migrations_execute_against_postgres() {
+    async fn legacy_owner_keeps_their_room_across_restarts() -> Result<(), DbErr> {
         let database_url = std::env::var("YANTUBE_TEST_DATABASE_URL")
             .expect("set YANTUBE_TEST_DATABASE_URL to run PostgreSQL tests");
-
-        let db = Database::connect(&database_url)
-            .await
-            .expect("test database should be reachable");
-
-        run_migrations(&db).await;
-        run_migrations(&db).await;
-
-        let rows = db
-            .query_all(sea_orm::Statement::from_string(
-                sea_orm::DbBackend::Postgres,
-                "SELECT column_name, is_nullable, column_default
-                 FROM information_schema.columns
-                 WHERE table_schema = 'public'
-                   AND table_name = 'live_room'
-                   AND column_name IN ('require_login', 'password_hash', 'access_revision')
-                 ORDER BY column_name"
-                    .to_string(),
-            ))
-            .await
-            .expect("privacy columns should be queryable");
-
-        let expected_defaults = [
-            ("access_revision", "0"),
-            ("password_hash", "''"),
-            ("require_login", "false"),
-        ];
-        assert_eq!(rows.len(), expected_defaults.len());
-        for (row, (column_name, default_fragment)) in rows.iter().zip(expected_defaults) {
-            let actual_name: String = row
-                .try_get("", "column_name")
-                .expect("column name should be present");
-            let is_nullable: String = row
-                .try_get("", "is_nullable")
-                .expect("nullability should be present");
-            let column_default: String = row
-                .try_get("", "column_default")
-                .expect("column default should be present");
-
-            assert_eq!(actual_name, column_name);
-            assert_eq!(is_nullable, "NO");
-            assert!(column_default.contains(default_fragment));
+        let db = Database::connect(&database_url).await?;
+        let txn = db.begin().await?;
+        txn.execute_unprepared("SET LOCAL search_path = pg_temp")
+            .await?;
+        for sql in &MIGRATIONS[..6] {
+            txn.execute_unprepared(sql).await?;
         }
+        txn.execute_unprepared(
+            r#"INSERT INTO "user" (username, password, stream_code, room_title)
+               VALUES ('host', 'hash', 'existing-key', '开播啦')"#,
+        )
+        .await?;
+
+        run_migrations(&txn).await?;
+        let owner = user::Entity::find().one(&txn).await?.unwrap();
+        let room = live_room::Entity::find().one(&txn).await?.unwrap();
+        assert_eq!(room.user_id, owner.id);
+        assert_eq!(room.stream_id, owner.username);
+        assert_eq!(room.stream_code, owner.stream_code);
+        assert_eq!(room.title, owner.room_title);
+        assert!(!room.require_login && room.password_hash.is_empty());
+
+        run_migrations(&txn).await?;
+        assert_eq!(live_room::Entity::find().all(&txn).await?, [room]);
+        txn.rollback().await
     }
 }

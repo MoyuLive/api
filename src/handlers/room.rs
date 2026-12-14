@@ -173,6 +173,9 @@ pub async fn access(
             Some(current_user.user_id),
             true,
         ),
+        None if room.require_login => {
+            return room_access_error_response(RoomAccessError::AccountRequired);
+        }
         None => {
             let guest_id = match normalize_guest_id(&request.guest_id) {
                 Ok(guest_id) => guest_id,
@@ -892,9 +895,7 @@ mod tests {
     async fn owned_privacy_update_rejects_non_owner_and_allows_owner() {
         let database_url = std::env::var("YANTUBE_TEST_DATABASE_URL")
             .expect("set YANTUBE_TEST_DATABASE_URL to run PostgreSQL tests");
-        let db = Database::connect(&database_url)
-            .await
-            .expect("test database should be reachable");
+        let db = crate::db::init_db(&database_url).await;
         let suffix = generate_random_string(16);
         let now = Utc::now().naive_utc();
         let owner = user::ActiveModel {

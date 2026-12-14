@@ -13,6 +13,19 @@ jobs:
   checks:
     name: Rust checks
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: yantube_test
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d yantube_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout
@@ -38,7 +51,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked
+        env:
+          YANTUBE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yantube_test
+        run: cargo test --locked -- --include-ignored --test-threads=1
 
   docker:
     name: Build and publish Docker image
