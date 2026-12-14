@@ -135,9 +135,7 @@ mod tests {
         let database_url = std::env::var("YANTUBE_TEST_DATABASE_URL")
             .expect("set YANTUBE_TEST_DATABASE_URL to run PostgreSQL tests");
 
-        let db = Database::connect(&database_url)
-            .await
-            .expect("test database should be reachable");
+        let db = crate::db::init_db(&database_url).await;
         (database_url, db)
     }
 

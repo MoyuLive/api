@@ -1,7 +1,7 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, response::Response, Json};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, PaginatorTrait, QueryFilter, Set, Statement, TransactionTrait,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -14,8 +14,18 @@ use crate::entities::{live_room, user};
 use crate::response::{error_response, success_response};
 use crate::AppState;
 
-pub(crate) const REGISTRATION_ADVISORY_LOCK_SQL: &str =
-    "SELECT pg_advisory_xact_lock(521351665736640)";
+pub(super) async fn begin_account_write(
+    db: &DatabaseConnection,
+) -> Result<DatabaseTransaction, sea_orm::DbErr> {
+    // A row lock cannot serialize first registration or concurrent demotions of different admins.
+    let txn = db.begin().await?;
+    txn.query_one(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(521351665736640)",
+    ))
+    .await?;
+    Ok(txn)
+}
 
 enum RegistrationError {
     DuplicateUsername,
@@ -104,7 +114,7 @@ pub async fn create(
 
     let hashed = hash_password(&req.password);
     let stream_code = generate_random_string(16);
-    let txn = match state.db.begin().await {
+    let txn = match begin_account_write(&state.db).await {
         Ok(txn) => txn,
         Err(e) => {
             error!("Failed to begin create user transaction: {}", e);
@@ -116,12 +126,6 @@ pub async fn create(
     };
 
     let created_user = async {
-        txn.query_one(Statement::from_string(
-            DbBackend::Postgres,
-            REGISTRATION_ADVISORY_LOCK_SQL.to_string(),
-        ))
-        .await?;
-
         let existing_users = user::Entity::find().count(&txn).await?;
         let duplicate = user::Entity::find()
             .filter(user::Column::Username.eq(&req.username))
@@ -331,9 +335,7 @@ pub async fn logout() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use axum::response::IntoResponse;
-    use sea_orm::{
-        ColumnTrait, ConnectionTrait, Database, DatabaseConnection, EntityTrait, QueryFilter,
-    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseConnection, EntityTrait};
     use tokio::sync::Barrier;
 
     use super::*;
@@ -341,32 +343,14 @@ mod tests {
         AppConfig, DbConfig, MetricsConfig, PlaybackConfig, PublishConfig, SrsConfig,
         StorageConfig, UserConfig,
     };
+    use crate::db::run_migrations;
     use crate::live_hub::LiveHub;
     use crate::srs_client::SrsClient;
-
-    const TEST_MIGRATIONS: &[&str] = &[
-        include_str!("../../migrations/01_create_users.sql"),
-        include_str!("../../migrations/02_create_srs_servers.sql"),
-        include_str!("../../migrations/03_create_live_sessions.sql"),
-        include_str!("../../migrations/04_create_forward_rules.sql"),
-        include_str!("../../migrations/05_add_user_room_title.sql"),
-        include_str!("../../migrations/06_create_live_stream_states.sql"),
-        include_str!("../../migrations/07_create_platform_admin_and_live_rooms.sql"),
-        include_str!("../../migrations/08_add_live_room_cover_url.sql"),
-        include_str!("../../migrations/09_add_live_room_privacy.sql"),
-    ];
 
     fn database_url_for_name(database_url: &str, database_name: &str) -> String {
         let mut url = url::Url::parse(database_url).expect("test database URL must be a URL");
         url.set_path(&format!("/{database_name}"));
         url.to_string()
-    }
-
-    async fn run_bundled_migrations(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
-        for migration in TEST_MIGRATIONS {
-            db.execute_unprepared(migration).await?;
-        }
-        Ok(())
     }
 
     fn registration_test_state(db: DatabaseConnection) -> Arc<AppState> {
@@ -437,7 +421,7 @@ mod tests {
                 panic!("isolated test database should be reachable: {error}");
             }
         };
-        if let Err(error) = run_bundled_migrations(&db).await {
+        if let Err(error) = run_migrations(&db).await {
             let _ = admin
                 .execute_unprepared(&format!("DROP DATABASE \"{database_name}\" WITH (FORCE)"))
                 .await;
@@ -518,17 +502,19 @@ mod tests {
             if rooms.len() != 1 || rooms[0].user_id != super_admins[0].id {
                 return Err("the super admin must own the only default room".to_string());
             }
-            let regular_user = users
-                .iter()
-                .find(|user| user.role == ROLE_USER)
-                .expect("regular user checked above");
-            let regular_user_room_count = live_room::Entity::find()
-                .filter(live_room::Column::UserId.eq(regular_user.id))
+            live_room::Entity::delete_by_id(rooms[0].id)
+                .exec(&db)
+                .await
+                .map_err(|error| format!("failed to delete the default room: {error}"))?;
+            run_migrations(&db)
+                .await
+                .map_err(|error| format!("failed to restart: {error}"))?;
+            let room_count = live_room::Entity::find()
                 .count(&db)
                 .await
-                .map_err(|error| format!("regular user rooms should be queryable: {error}"))?;
-            if regular_user_room_count != 0 {
-                return Err("the regular user must not receive a default room".to_string());
+                .map_err(|error| format!("rooms should be queryable: {error}"))?;
+            if room_count != 0 {
+                return Err("restart created rooms for a viewer or former owner".to_string());
             }
 
             Ok::<_, String>(())
@@ -566,7 +552,7 @@ mod tests {
                 let db = Database::connect(&test_url).await.map_err(|error| {
                     format!("isolated test database should be reachable: {error}")
                 })?;
-                run_bundled_migrations(&db)
+                run_migrations(&db)
                     .await
                     .map_err(|error| format!("bundled migrations should succeed: {error}"))?;
 

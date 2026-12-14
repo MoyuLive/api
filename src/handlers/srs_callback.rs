@@ -1,6 +1,9 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{NaiveDateTime, Utc};
-use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    Set, TransactionTrait,
+};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,7 +32,7 @@ pub struct PublishBody {
     pub tc_url: String,
     #[serde(default)]
     pub vhost: String,
-    #[serde(default, alias = "client_id")]
+    #[serde(default)]
     pub client_id: String,
 }
 
@@ -37,16 +40,25 @@ pub struct PublishBody {
 pub struct UnpublishBody {
     #[serde(default)]
     pub stream: String,
+    #[serde(default)]
+    pub client_id: String,
 }
 
 #[derive(Deserialize, Debug)]
-pub struct PlayBody {
+pub struct PlaybackBody {
     #[serde(default)]
     pub stream: String,
     #[serde(default)]
     pub param: String,
-    #[serde(default, alias = "client_id")]
+    #[serde(default)]
     pub client_id: String,
+}
+
+impl PlaybackBody {
+    fn stream_id(&self) -> &str {
+        // SRS includes the playlist extension in HLS play and stop callbacks.
+        self.stream.strip_suffix(".m3u8").unwrap_or(&self.stream)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -55,14 +67,6 @@ pub struct ForwardBody {
     pub app: String,
     #[serde(default)]
     pub stream: String,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct StopBody {
-    #[serde(default)]
-    pub stream: String,
-    #[serde(default, alias = "client_id")]
-    pub client_id: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -205,7 +209,7 @@ async fn matching_forward_rules(
 }
 
 async fn mark_live_stream_published(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     stream_id: &str,
     user_id: i32,
     now: NaiveDateTime,
@@ -251,7 +255,7 @@ async fn mark_live_stream_published(
 }
 
 async fn mark_live_stream_unpublished(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     stream_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
@@ -366,40 +370,51 @@ pub async fn on_publish(
 
     let now = chrono::Utc::now().naive_utc();
 
-    // Atomic upsert — handles race condition with ON CONFLICT
     let session = live_session::ActiveModel {
         stream_id: Set(body.stream.clone()),
-        app: Set(body.app.clone()),
-        vhost: Set(body.vhost.clone()),
+        app: Set(body.app),
+        vhost: Set(body.vhost),
         user_id: Set(user_model.id),
-        client_id: Set(body.client_id.clone()),
-        stream_url: Set(stream_url.clone()),
+        client_id: Set(body.client_id),
+        stream_url: Set(stream_url),
         status: Set("active".to_string()),
         started_at: Set(now),
+        ended_at: Set(None),
         ..Default::default()
     };
 
-    if let Err(e) = live_session::Entity::insert(session)
-        .on_conflict(
-            sea_orm::sea_query::OnConflict::column(live_session::Column::StreamId)
-                .update_columns([
-                    live_session::Column::App,
-                    live_session::Column::Vhost,
-                    live_session::Column::UserId,
-                    live_session::Column::ClientId,
-                    live_session::Column::StreamUrl,
-                    live_session::Column::Status,
-                    live_session::Column::StartedAt,
-                ])
-                .to_owned(),
-        )
-        .exec(&state.db)
-        .await
-    {
-        error!("on_publish: failed to upsert live session: {}", e);
-    }
-    if let Err(e) = mark_live_stream_published(&state.db, &body.stream, user_model.id, now).await {
-        error!("on_publish: failed to update live stream state: {}", e);
+    let upsert = live_session::Entity::insert(session).on_conflict(
+        sea_orm::sea_query::OnConflict::column(live_session::Column::StreamId)
+            .update_columns([
+                live_session::Column::App,
+                live_session::Column::Vhost,
+                live_session::Column::UserId,
+                live_session::Column::ClientId,
+                live_session::Column::StreamUrl,
+                live_session::Column::Status,
+                live_session::Column::StartedAt,
+                live_session::Column::EndedAt,
+            ])
+            .to_owned(),
+    );
+    let result = state
+        .db
+        .transaction(|txn| {
+            Box::pin(async move {
+                upsert.exec_without_returning(txn).await?;
+                mark_live_stream_published(txn, &room_model.stream_id, user_model.id, now).await
+            })
+        })
+        .await;
+    if let Err(e) = result {
+        error!("on_publish: failed to start live session: {}", e);
+        return (
+            StatusCode::OK,
+            Json(CallbackResponse {
+                code: 1,
+                data: None,
+            }),
+        );
     }
 
     info!(
@@ -456,7 +471,7 @@ pub async fn on_unpublish(
     info!(stream = %body.stream, "on_unpublish callback");
 
     let now = chrono::Utc::now().naive_utc();
-    let result = live_session::Entity::update_many()
+    let mut end_session = live_session::Entity::update_many()
         .filter(live_session::Column::StreamId.eq(&body.stream))
         .filter(live_session::Column::Status.eq("active"))
         .col_expr(
@@ -466,17 +481,30 @@ pub async fn on_unpublish(
         .col_expr(
             live_session::Column::EndedAt,
             sea_orm::sea_query::Expr::value(Some(now)),
-        )
-        .exec(&state.db)
-        .await;
+        );
+    if !body.client_id.is_empty() {
+        end_session = end_session.filter(live_session::Column::ClientId.eq(&body.client_id));
+    }
 
-    if let Err(e) = result {
+    let stream_id = body.stream.clone();
+    let result = state
+        .db
+        .transaction::<_, _, DbErr>(|txn| {
+            Box::pin(async move {
+                if end_session.exec(txn).await?.rows_affected == 0 {
+                    return Ok(false);
+                }
+                mark_live_stream_unpublished(txn, &stream_id, now).await?;
+                Ok(true)
+            })
+        })
+        .await;
+    if let Err(e) = &result {
         error!("on_unpublish: failed to end live session: {}", e);
     }
-    if let Err(e) = mark_live_stream_unpublished(&state.db, &body.stream, now).await {
-        error!("on_unpublish: failed to update live stream state: {}", e);
+    if !matches!(result, Ok(false)) {
+        state.live_hub.clear_stream(&body.stream).await;
     }
-    state.live_hub.clear_stream(&body.stream).await;
 
     (
         StatusCode::OK,
@@ -490,7 +518,7 @@ pub async fn on_unpublish(
 // POST /api/internal/srs/on_play
 pub async fn on_play(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<PlayBody>,
+    Json(body): Json<PlaybackBody>,
 ) -> impl IntoResponse {
     let deny = |stream: &str| {
         warn!(stream = %stream, reason = "room access denied", "on_play denied");
@@ -503,28 +531,29 @@ pub async fn on_play(
         )
     };
 
-    if body.stream.is_empty() || body.client_id.is_empty() {
-        return deny(&body.stream);
+    let stream_id = body.stream_id();
+    if stream_id.is_empty() || body.client_id.is_empty() {
+        return deny(stream_id);
     }
 
     let Some(ticket) = parse_room_ticket_from_param(&body.param) else {
-        return deny(&body.stream);
+        return deny(stream_id);
     };
 
     let room = match live_room::Entity::find()
-        .filter(live_room::Column::StreamId.eq(&body.stream))
+        .filter(live_room::Column::StreamId.eq(stream_id))
         .filter(live_room::Column::Enabled.eq(true))
         .one(&state.db)
         .await
     {
         Ok(Some(room)) => room,
-        Ok(None) | Err(_) => return deny(&body.stream),
+        Ok(None) | Err(_) => return deny(stream_id),
     };
 
     let claims = match admit_room_ticket_with_account_check(
         &state.db,
         &ticket,
-        &body.stream,
+        stream_id,
         &room,
         &state.config.user.auth_secret,
         Utc::now(),
@@ -532,12 +561,12 @@ pub async fn on_play(
     .await
     {
         Ok(claims) => claims,
-        Err(_) => return deny(&body.stream),
+        Err(_) => return deny(stream_id),
     };
 
     state
         .live_hub
-        .play(&body.stream, &body.client_id, &claims.viewer_key)
+        .play(stream_id, &body.client_id, &claims.viewer_key)
         .await;
 
     (
@@ -552,10 +581,11 @@ pub async fn on_play(
 // POST /api/internal/srs/on_stop
 pub async fn on_stop(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<StopBody>,
+    Json(body): Json<PlaybackBody>,
 ) -> impl IntoResponse {
-    if !body.stream.is_empty() && !body.client_id.is_empty() {
-        state.live_hub.stop(&body.stream, &body.client_id).await;
+    let stream_id = body.stream_id();
+    if !stream_id.is_empty() && !body.client_id.is_empty() {
+        state.live_hub.stop(stream_id, &body.client_id).await;
     }
 
     (
@@ -721,8 +751,8 @@ mod tests {
         }
     }
 
-    fn play_body(stream: &str, param: String, client_id: &str) -> PlayBody {
-        PlayBody {
+    fn play_body(stream: &str, param: String, client_id: &str) -> PlaybackBody {
+        PlaybackBody {
             stream: stream.to_string(),
             param,
             client_id: client_id.to_string(),
@@ -942,7 +972,7 @@ mod tests {
                 on_play(
                     State(state.clone()),
                     Json(play_body(
-                        &room.stream_id,
+                        "room-one.m3u8",
                         format!("?ticket={viewer_a_ticket}"),
                         "client-b",
                     )),
@@ -980,10 +1010,7 @@ mod tests {
             callback_code(
                 on_stop(
                     State(state.clone()),
-                    Json(StopBody {
-                        stream: room.stream_id.clone(),
-                        client_id: "client-a".to_string(),
-                    }),
+                    Json(play_body(&room.stream_id, String::new(), "client-a")),
                 )
                 .await,
             )
@@ -997,10 +1024,7 @@ mod tests {
             callback_code(
                 on_stop(
                     State(state.clone()),
-                    Json(StopBody {
-                        stream: room.stream_id.clone(),
-                        client_id: "client-b".to_string(),
-                    }),
+                    Json(play_body("room-one.m3u8", String::new(), "client-b")),
                 )
                 .await,
             )
@@ -1018,10 +1042,7 @@ mod tests {
                 callback_code(
                     on_stop(
                         State(state.clone()),
-                        Json(StopBody {
-                            stream: room.stream_id.clone(),
-                            client_id: client_id.to_string(),
-                        }),
+                        Json(play_body(&room.stream_id, String::new(), client_id)),
                     )
                     .await,
                 )
@@ -1037,6 +1058,7 @@ mod tests {
                 on_unpublish(
                     State(state),
                     Json(UnpublishBody {
+                        client_id: "publisher".to_string(),
                         stream: room.stream_id.clone(),
                     }),
                 )
@@ -1069,10 +1091,7 @@ mod tests {
             crate::live_hub::RoomEvent::ViewerCount { count: 1 }
         );
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_exec_errors([
-                DbErr::Custom("live session update failed".to_string()),
-                DbErr::Custom("stream state update failed".to_string()),
-            ])
+            .append_exec_errors([DbErr::Custom("live session update failed".to_string())])
             .into_connection();
 
         assert_eq!(
@@ -1080,6 +1099,7 @@ mod tests {
                 on_unpublish(
                     State(test_state_with_hub(db, hub.clone())),
                     Json(UnpublishBody {
+                        client_id: "publisher".to_string(),
                         stream: "room-one".to_string(),
                     }),
                 )

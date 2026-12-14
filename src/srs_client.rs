@@ -168,29 +168,17 @@ impl SrsClient {
         Ok(all_streams)
     }
 
-    pub async fn get_stream(&self, stream_id: &str) -> Result<Option<SrsStream>, String> {
-        let encoded_id: String = percent_encode(stream_id.as_bytes(), NON_ALPHANUMERIC).collect();
-        let path = format!("/api/v1/streams/{}/", encoded_id);
-        let body = self.do_request("GET", &path).await?;
-
-        #[derive(Deserialize)]
-        struct Wrapper {
-            code: i32,
-            data: Option<SrsStream>,
-        }
-
-        let resp: Wrapper =
-            serde_json::from_str(&body).map_err(|e| format!("parse error: {}", e))?;
-        if resp.code != 0 {
-            return Err(format!("SRS API error: code={}", resp.code));
-        }
-
-        Ok(resp.data)
+    pub async fn publishing_stream(&self, name: &str) -> Result<Option<SrsStream>, String> {
+        Ok(self
+            .list_all_streams()
+            .await?
+            .into_iter()
+            .find(|stream| stream.name == name && stream.is_publishing()))
     }
 
     pub async fn kick_client(&self, client_id: &str) -> Result<(), String> {
         let encoded_id: String = percent_encode(client_id.as_bytes(), NON_ALPHANUMERIC).collect();
-        let path = format!("/api/v1/clients/{}/", encoded_id);
+        let path = format!("/api/v1/clients/{}", encoded_id);
         let body = self.do_request("DELETE", &path).await?;
 
         let resp: SrsApiResponse =

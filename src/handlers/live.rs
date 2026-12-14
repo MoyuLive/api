@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 use tokio::fs;
-use tracing::{error, info};
+use tracing::error;
 
 use crate::auth::{generate_random_string, CurrentUser};
 use crate::entities::{live_room, live_session};
@@ -712,7 +712,7 @@ pub async fn stream_status(
         }
     }
 
-    match state.srs_client.get_stream(&stream_id).await {
+    match state.srs_client.publishing_stream(&stream_id).await {
         Ok(Some(stream)) => (
             StatusCode::OK,
             success_response(serde_json::json!({
@@ -752,101 +752,74 @@ pub async fn stop_stream(
     State(state): State<Arc<AppState>>,
     auth_user: CurrentUser,
     Json(req): Json<StopStreamRequest>,
-) -> impl IntoResponse {
-    // Get the live session to find the client ID
-    let session = live_session::Entity::find()
-        .filter(live_session::Column::StreamId.eq(&req.stream_id))
-        .filter(live_session::Column::Status.eq("active"))
+) -> (StatusCode, Response) {
+    let room = match live_room::Entity::find()
+        .filter(live_room::Column::StreamId.eq(&req.stream_id))
         .one(&state.db)
-        .await;
-
-    match session {
-        Ok(Some(s)) => {
-            // Verify stream ownership
-            if !auth_user.is_admin() && s.user_id != auth_user.user_id {
-                return (
-                    StatusCode::FORBIDDEN,
-                    error_response(403, "you can only stop your own streams"),
-                );
-            }
-
-            let client_id = if s.client_id.is_empty() {
-                req.stream_id.clone()
-            } else {
-                s.client_id
-            };
-
-            match state.srs_client.kick_client(&client_id).await {
-                Ok(_) => {
-                    info!("Stream stopped: {}", req.stream_id);
-                    (
-                        StatusCode::OK,
-                        success_response(serde_json::json!({
-                            "stream_id": req.stream_id,
-                            "stopped": true,
-                        })),
-                    )
-                }
-                Err(e) => {
-                    error!("Failed to kick client: {}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        error_response(500, "failed to stop stream"),
-                    )
-                }
-            }
-        }
+        .await
+    {
+        Ok(Some(room)) => room,
         Ok(None) => {
-            match live_room::Entity::find()
-                .filter(live_room::Column::StreamId.eq(&req.stream_id))
-                .one(&state.db)
-                .await
-            {
-                Ok(Some(room)) if auth_user.is_admin() || room.user_id == auth_user.user_id => {}
-                Ok(Some(_)) => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        error_response(403, "you can only stop your own streams"),
-                    );
-                }
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        error_response(404, "live room not found"),
-                    );
-                }
-                Err(e) => {
-                    error!("Failed to get live room: {}", e);
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        error_response(500, "failed to get live room"),
-                    );
-                }
-            }
-
-            // Try kicking via stream name as fallback after authorization.
-            match state.srs_client.kick_client(&req.stream_id).await {
-                Ok(_) => (
-                    StatusCode::OK,
-                    success_response(serde_json::json!({
-                        "stream_id": req.stream_id,
-                        "stopped": true,
-                    })),
-                ),
-                Err(e) => {
-                    error!("Failed to kick client: {}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        error_response(500, "failed to stop stream"),
-                    )
-                }
-            }
+            return (
+                StatusCode::NOT_FOUND,
+                error_response(404, "live room not found"),
+            )
         }
         Err(e) => {
-            error!("Failed to get live session: {}", e);
+            error!("Failed to get live room: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_response(500, "failed to get live room"),
+            );
+        }
+    };
+    if !auth_user.is_admin() && room.user_id != auth_user.user_id {
+        return (
+            StatusCode::FORBIDDEN,
+            error_response(403, "you can only stop your own streams"),
+        );
+    }
+
+    let stream = match state.srs_client.publishing_stream(&room.stream_id).await {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                error_response(404, "stream is offline"),
+            )
+        }
+        Err(e) => {
+            error!("Failed to query SRS publisher: {}", e);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_response(503, "failed to query live streams"),
+            );
+        }
+    };
+    let Some(client_id) = stream
+        .publish
+        .and_then(|p| p.cid)
+        .filter(|id| !id.is_empty())
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            error_response(502, "missing publisher id"),
+        );
+    };
+
+    match state.srs_client.kick_client(&client_id).await {
+        Ok(()) => (
+            StatusCode::OK,
+            success_response(serde_json::json!({
+                "stream_id": room.stream_id,
+                "stopped": true,
+            })),
+        ),
+        Err(e) => {
+            error!("Failed to stop stream: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to get live session"),
+                error_response(500, "failed to stop stream"),
             )
         }
     }
@@ -896,41 +869,38 @@ pub async fn public_live_rooms(State(state): State<Arc<AppState>>) -> impl IntoR
         .filter(SrsStream::is_publishing)
         .collect();
     let stream_ids: Vec<String> = streams.iter().map(|stream| stream.name.clone()).collect();
+    if stream_ids.is_empty() {
+        return (
+            StatusCode::OK,
+            success_response(Vec::<PublicLiveRoom>::new()),
+        );
+    }
     let viewer_counts = state.live_hub.viewer_counts(&stream_ids).await;
-    let sessions = if stream_ids.is_empty() {
-        Vec::new()
-    } else {
-        match live_session::Entity::find()
-            .filter(live_session::Column::StreamId.is_in(stream_ids))
-            .filter(live_session::Column::Status.eq("active"))
-            .all(&state.db)
-            .await
-        {
-            Ok(sessions) => sessions,
-            Err(e) => {
-                error!("Failed to load active live session metadata: {}", e);
-                Vec::new()
-            }
+    let rooms = match live_room::Entity::find()
+        .filter(live_room::Column::StreamId.is_in(stream_ids.iter().cloned()))
+        .filter(live_room::Column::Enabled.eq(true))
+        .all(&state.db)
+        .await
+    {
+        Ok(rooms) => rooms,
+        Err(e) => {
+            error!("Failed to load live room metadata: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_response(500, "failed to load live rooms"),
+            );
         }
     };
-
-    let room_ids: Vec<String> = sessions
-        .iter()
-        .map(|session| session.stream_id.clone())
-        .collect();
-    let rooms = if room_ids.is_empty() {
-        Vec::new()
-    } else {
-        match live_room::Entity::find()
-            .filter(live_room::Column::StreamId.is_in(room_ids))
-            .all(&state.db)
-            .await
-        {
-            Ok(rooms) => rooms,
-            Err(e) => {
-                error!("Failed to load live room metadata: {}", e);
-                Vec::new()
-            }
+    let sessions = match live_session::Entity::find()
+        .filter(live_session::Column::StreamId.is_in(stream_ids))
+        .filter(live_session::Column::Status.eq("active"))
+        .all(&state.db)
+        .await
+    {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            error!("Failed to load active live session metadata: {}", e);
+            Vec::new()
         }
     };
 
@@ -956,16 +926,14 @@ fn build_public_live_rooms(
     let mut rooms: Vec<PublicLiveRoom> = streams
         .into_iter()
         .filter(SrsStream::is_publishing)
-        .map(|stream| {
+        .filter_map(|stream| {
             let session = sessions_by_stream_id.get(&stream.name);
-            let room = rooms_by_stream_id.get(&stream.name);
+            let room = rooms_by_stream_id.get(&stream.name)?;
             let started_at = session.map(|session| session.started_at);
             let viewer_count = viewer_counts.get(&stream.name).copied().unwrap_or(0);
-            PublicLiveRoom {
-                title: room
-                    .map(|room| public_room_title(&room.title, &stream.name))
-                    .unwrap_or_else(|| stream.name.clone()),
-                cover_url: room.map(|room| room.cover_url.clone()).unwrap_or_default(),
+            Some(PublicLiveRoom {
+                title: public_room_title(&room.title, &stream.name),
+                cover_url: room.cover_url.clone(),
                 stream_id: stream.name,
                 app: stream.app,
                 status: "live".to_string(),
@@ -981,12 +949,10 @@ fn build_public_live_rooms(
                     .and_then(|video| positive_dimension(video.height)),
                 recv_kbps: stream.kbps.as_ref().map(|kbps| kbps.recv_30s),
                 send_kbps: stream.kbps.as_ref().map(|kbps| kbps.send_30s),
-                require_login: room.map(|room| room.require_login).unwrap_or(false),
-                has_password: room
-                    .map(|room| !room.password_hash.is_empty())
-                    .unwrap_or(false),
+                require_login: room.require_login,
+                has_password: !room.password_hash.is_empty(),
                 viewer_count,
-            }
+            })
         })
         .collect();
 
@@ -1138,6 +1104,7 @@ mod tests {
             vec![
                 srs_stream("dawu", 60_000),
                 inactive_srs_stream("inactive-source"),
+                srs_stream("unlisted", 60_000),
             ],
             vec![
                 live_session("dawu", started_at),
@@ -1208,12 +1175,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_stream_rejects_non_owner_without_an_active_session() {
+    async fn stop_stream_rejects_non_owner() {
         use sea_orm::{DbBackend, MockDatabase};
 
         let state = mock_state(
             MockDatabase::new(DbBackend::Postgres)
-                .append_query_results([Vec::<live_session::Model>::new()])
                 .append_query_results([vec![live_room_model("dawu", "大雾的游戏时间")]])
                 .into_connection(),
         );

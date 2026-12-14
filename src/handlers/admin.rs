@@ -6,8 +6,8 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -15,10 +15,8 @@ use tracing::{error, info};
 
 use crate::auth::{generate_random_string, hash_password, normalize_role, CurrentUser};
 use crate::entities::{live_room, live_session, live_stream_state, user};
-use crate::handlers::account::{
-    validate_password, validate_username, REGISTRATION_ADVISORY_LOCK_SQL,
-};
-use crate::handlers::live::normalize_room_title;
+use crate::handlers::account::{begin_account_write, validate_password, validate_username};
+use crate::handlers::live::{self, normalize_room_title, StopStreamRequest};
 use crate::response::{error_response, success_response};
 use crate::room_access::{prepare_privacy_update, RoomAccessError, RoomPrivacyInput};
 use crate::room_privacy::{
@@ -163,7 +161,7 @@ fn validate_stream_id(stream_id: &str) -> Result<String, (StatusCode, Response)>
 
 #[allow(clippy::result_large_err)]
 async fn ensure_user_exists(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     user_id: i32,
 ) -> Result<user::Model, (StatusCode, Response)> {
     match user::Entity::find_by_id(user_id).one(db).await {
@@ -182,52 +180,45 @@ async fn ensure_user_exists(
     }
 }
 
-async fn has_other_enabled_super_admin(
+async fn user_for_change(
     db: &DatabaseConnection,
-    user_id: i32,
-) -> Result<bool, sea_orm::DbErr> {
-    let count = user::Entity::find()
-        .filter(user::Column::Role.eq(crate::auth::ROLE_SUPER_ADMIN))
-        .filter(user::Column::Enabled.eq(true))
-        .filter(user::Column::Id.ne(user_id))
-        .count(db)
-        .await?;
-
-    Ok(count > 0)
-}
-
-#[allow(clippy::result_large_err)]
-async fn assert_not_last_enabled_super_admin_change(
-    db: &DatabaseConnection,
-    target: &user::Model,
+    id: i32,
     next_role: Option<&str>,
     next_enabled: Option<bool>,
-) -> Result<(), (StatusCode, Response)> {
-    let would_stop_being_enabled_super_admin = target.role == crate::auth::ROLE_SUPER_ADMIN
-        && target.enabled
-        && (next_role
-            .map(|role| role != crate::auth::ROLE_SUPER_ADMIN)
-            .unwrap_or(false)
-            || next_enabled == Some(false));
-
-    if !would_stop_being_enabled_super_admin {
-        return Ok(());
-    }
-
-    match has_other_enabled_super_admin(db, target.id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err((
-            StatusCode::BAD_REQUEST,
-            error_response(400, "at least one enabled super admin is required"),
-        )),
-        Err(e) => {
-            error!("Failed to check super admin guard: {}", e);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to check super admin guard"),
-            ))
+) -> Result<(DatabaseTransaction, user::Model), (StatusCode, Response)> {
+    let txn = begin_account_write(db).await.map_err(|e| {
+        error!("Failed to lock user accounts: {}", e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_response(500, "failed to update user"),
+        )
+    })?;
+    let target = ensure_user_exists(&txn, id).await?;
+    if target.enabled
+        && target.role == crate::auth::ROLE_SUPER_ADMIN
+        && (next_enabled == Some(false) || next_role.is_some_and(|role| role != target.role))
+    {
+        let others = user::Entity::find()
+            .filter(user::Column::Role.eq(crate::auth::ROLE_SUPER_ADMIN))
+            .filter(user::Column::Enabled.eq(true))
+            .filter(user::Column::Id.ne(id))
+            .count(&txn)
+            .await
+            .map_err(|e| {
+                error!("Failed to check super admin guard: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_response(500, "failed to check super admin guard"),
+                )
+            })?;
+        if others == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                error_response(400, "at least one enabled super admin is required"),
+            ));
         }
     }
+    Ok((txn, target))
 }
 
 #[allow(clippy::result_large_err)]
@@ -382,7 +373,8 @@ pub async fn create_user(
     };
 
     let stream_code = generate_random_string(16);
-    let txn = match state.db.begin().await {
+    let hashed = hash_password(&req.password);
+    let txn = match begin_account_write(&state.db).await {
         Ok(txn) => txn,
         Err(e) => {
             error!("Failed to begin create admin user transaction: {}", e);
@@ -392,20 +384,6 @@ pub async fn create_user(
             );
         }
     };
-
-    if let Err(e) = txn
-        .query_one(Statement::from_string(
-            DbBackend::Postgres,
-            REGISTRATION_ADVISORY_LOCK_SQL.to_string(),
-        ))
-        .await
-    {
-        error!("Failed to lock user registration: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response(500, "failed to create user"),
-        );
-    }
 
     match user::Entity::find()
         .filter(user::Column::Username.eq(&req.username))
@@ -430,7 +408,7 @@ pub async fn create_user(
 
     let active = user::ActiveModel {
         username: Set(req.username.clone()),
-        password: Set(hash_password(&req.password)),
+        password: Set(hashed),
         stream_code: Set(stream_code.clone()),
         room_title: Set(String::new()),
         role: Set(role.to_string()),
@@ -496,11 +474,6 @@ pub async fn update_user(
         return response;
     }
 
-    let target = match ensure_user_exists(&state.db, id).await {
-        Ok(user) => user,
-        Err(response) => return response,
-    };
-
     let next_role = match req.role.as_deref() {
         Some(role) => match normalize_role(role) {
             Some(role) => Some(role),
@@ -509,20 +482,26 @@ pub async fn update_user(
         None => None,
     };
 
-    if let Err(response) =
-        assert_not_last_enabled_super_admin_change(&state.db, &target, next_role, req.enabled).await
-    {
-        return response;
-    }
-
     if let Some(username) = req.username.as_deref() {
         if let Err(response) = validate_username(username) {
             return response;
         }
+    }
+    if let Some(password) = req.password.as_deref() {
+        if let Err(response) = validate_password(password) {
+            return response;
+        }
+    }
+    let hashed = req.password.as_deref().map(hash_password);
+    let (txn, target) = match user_for_change(&state.db, id, next_role, req.enabled).await {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
+    if let Some(username) = req.username.as_deref() {
         match user::Entity::find()
             .filter(user::Column::Username.eq(username))
             .filter(user::Column::Id.ne(id))
-            .one(&state.db)
+            .one(&txn)
             .await
         {
             Ok(Some(_)) => {
@@ -542,18 +521,12 @@ pub async fn update_user(
         }
     }
 
-    if let Some(password) = req.password.as_deref() {
-        if let Err(response) = validate_password(password) {
-            return response;
-        }
-    }
-
     let mut active: user::ActiveModel = target.into();
     if let Some(username) = req.username {
         active.username = Set(username);
     }
-    if let Some(password) = req.password {
-        active.password = Set(hash_password(&password));
+    if let Some(password) = hashed {
+        active.password = Set(password);
     }
     if let Some(role) = next_role {
         active.role = Set(role.to_string());
@@ -562,7 +535,13 @@ pub async fn update_user(
         active.enabled = Set(enabled);
     }
 
-    match active.update(&state.db).await {
+    let result = async {
+        let updated = active.update(&txn).await?;
+        txn.commit().await?;
+        Ok::<_, sea_orm::DbErr>(updated)
+    }
+    .await;
+    match result {
         Ok(updated) => (
             StatusCode::OK,
             success_response(AdminUserResponse {
@@ -596,22 +575,15 @@ pub async fn delete_user(
         return response;
     }
 
-    let target = match ensure_user_exists(&state.db, id).await {
-        Ok(user) => user,
+    let (txn, _) = match user_for_change(&state.db, id, None, Some(false)).await {
+        Ok(result) => result,
         Err(response) => return response,
     };
-
-    if let Err(response) =
-        assert_not_last_enabled_super_admin_change(&state.db, &target, Some("user"), Some(false))
-            .await
-    {
-        return response;
-    }
 
     let active_count = match live_session::Entity::find()
         .filter(live_session::Column::UserId.eq(id))
         .filter(live_session::Column::Status.eq("active"))
-        .count(&state.db)
+        .count(&txn)
         .await
     {
         Ok(count) => count,
@@ -632,17 +604,6 @@ pub async fn delete_user(
             error_response(400, "stop active streams before deleting user"),
         );
     }
-
-    let txn = match state.db.begin().await {
-        Ok(txn) => txn,
-        Err(e) => {
-            error!("Failed to begin delete user transaction: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to delete user"),
-            );
-        }
-    };
 
     if let Err(e) = live_session::Entity::delete_many()
         .filter(live_session::Column::UserId.eq(id))
@@ -920,185 +881,104 @@ pub async fn update_room(
         );
     }
 
-    let updates_privacy =
-        req.require_login.is_some() || req.password_enabled.is_some() || req.password.is_some();
-    if updates_privacy {
-        let user_id = match req.user_id {
-            Some(user_id) => match ensure_user_exists(&state.db, user_id).await {
-                Ok(owner) => Some(owner.id),
+    let user_id = match req.user_id {
+        Some(user_id) => match ensure_user_exists(&state.db, user_id).await {
+            Ok(owner) => Some(owner.id),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let stream_id = match req.stream_id.as_deref() {
+        Some(stream_id) => {
+            let stream_id = match validate_stream_id(stream_id) {
+                Ok(stream_id) => stream_id,
                 Err(response) => return response,
-            },
-            None => None,
-        };
-        let stream_id = match req.stream_id.as_deref() {
-            Some(stream_id) => {
-                let stream_id = match validate_stream_id(stream_id) {
-                    Ok(stream_id) => stream_id,
-                    Err(response) => return response,
-                };
-                match live_room::Entity::find()
-                    .filter(live_room::Column::StreamId.eq(&stream_id))
-                    .filter(live_room::Column::Id.ne(id))
-                    .one(&state.db)
-                    .await
-                {
-                    Ok(Some(_)) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            error_response(400, "stream id already exists"),
-                        );
-                    }
-                    Ok(None) => Some(stream_id),
-                    Err(e) => {
-                        error!("Failed to check room duplicate: {}", e);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            error_response(500, "failed to check room"),
-                        );
-                    }
+            };
+            match live_room::Entity::find()
+                .filter(live_room::Column::StreamId.eq(&stream_id))
+                .filter(live_room::Column::Id.ne(id))
+                .one(&state.db)
+                .await
+            {
+                Ok(Some(_)) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        error_response(400, "stream id already exists"),
+                    );
+                }
+                Ok(None) => Some(stream_id),
+                Err(e) => {
+                    error!("Failed to check room duplicate: {}", e);
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        error_response(500, "failed to check room"),
+                    );
                 }
             }
-            None => None,
-        };
-        let title = match req.title.as_deref() {
-            Some(title) => match normalize_room_title(title) {
-                Ok(title) => Some(title),
-                Err(message) => return (StatusCode::BAD_REQUEST, error_response(400, message)),
-            },
-            None => None,
-        };
-        let patch = LockedRoomUpdate {
-            require_login: req.require_login,
-            password_enabled: req.password_enabled,
-            password: req.password,
-            title,
-            user_id,
-            stream_id,
-            enabled: req.enabled,
-        };
-        let room = match update_room_with_privacy_locked(
-            &state.db,
-            id,
-            RoomUpdateActor::Admin,
-            patch,
-            Utc::now(),
-        )
-        .await
-        {
-            Ok(room) => room,
-            Err(RoomPrivacyUpdateError::NotFound) => {
-                return (StatusCode::NOT_FOUND, error_response(404, "room not found"));
-            }
-            Err(RoomPrivacyUpdateError::Forbidden) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    error_response(403, "room update forbidden"),
-                );
-            }
-            Err(RoomPrivacyUpdateError::Invalid(RoomAccessError::MalformedPassword)) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    error_response(400, "invalid password"),
-                );
-            }
-            Err(RoomPrivacyUpdateError::Invalid(_)) => {
-                error!("Failed to update room privacy");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error_response(500, "failed to update room"),
-                );
-            }
-            Err(RoomPrivacyUpdateError::Database(database_error)) => {
-                let _ = database_error;
-                error!("Failed to update room privacy");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error_response(500, "failed to update room"),
-                );
-            }
-        };
-        sync_legacy_user_room_fields(&state.db, &room).await;
-        return match room_response(&state.db, room).await {
-            Ok(response) => (StatusCode::OK, success_response(response)),
-            Err(response) => response,
-        };
-    }
-
-    let room = match live_room::Entity::find_by_id(id).one(&state.db).await {
-        Ok(Some(room)) => room,
-        Ok(None) => return (StatusCode::NOT_FOUND, error_response(404, "room not found")),
-        Err(e) => {
-            error!("Failed to find room: {}", e);
+        }
+        None => None,
+    };
+    let title = match req.title.as_deref() {
+        Some(title) => match normalize_room_title(title) {
+            Ok(title) => Some(title),
+            Err(message) => return (StatusCode::BAD_REQUEST, error_response(400, message)),
+        },
+        None => None,
+    };
+    let patch = LockedRoomUpdate {
+        require_login: req.require_login,
+        password_enabled: req.password_enabled,
+        password: req.password,
+        title,
+        user_id,
+        stream_id,
+        enabled: req.enabled,
+    };
+    let room = match update_room_with_privacy_locked(
+        &state.db,
+        id,
+        RoomUpdateActor::Admin,
+        patch,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(room) => room,
+        Err(RoomPrivacyUpdateError::NotFound) => {
+            return (StatusCode::NOT_FOUND, error_response(404, "room not found"));
+        }
+        Err(RoomPrivacyUpdateError::Forbidden) => {
+            return (
+                StatusCode::FORBIDDEN,
+                error_response(403, "room update forbidden"),
+            );
+        }
+        Err(RoomPrivacyUpdateError::Invalid(RoomAccessError::MalformedPassword)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                error_response(400, "invalid password"),
+            );
+        }
+        Err(RoomPrivacyUpdateError::Invalid(_)) => {
+            error!("Failed to update room privacy");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to find room"),
+                error_response(500, "failed to update room"),
+            );
+        }
+        Err(RoomPrivacyUpdateError::Database(database_error)) => {
+            let _ = database_error;
+            error!("Failed to update room privacy");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_response(500, "failed to update room"),
             );
         }
     };
-
-    let mut active: live_room::ActiveModel = room.into();
-    if let Some(user_id) = req.user_id {
-        let owner = match ensure_user_exists(&state.db, user_id).await {
-            Ok(user) => user,
-            Err(response) => return response,
-        };
-        active.user_id = Set(owner.id);
-    }
-    if let Some(stream_id) = req.stream_id {
-        let stream_id = match validate_stream_id(&stream_id) {
-            Ok(stream_id) => stream_id,
-            Err(response) => return response,
-        };
-        match live_room::Entity::find()
-            .filter(live_room::Column::StreamId.eq(&stream_id))
-            .filter(live_room::Column::Id.ne(id))
-            .one(&state.db)
-            .await
-        {
-            Ok(Some(_)) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    error_response(400, "stream id already exists"),
-                );
-            }
-            Ok(None) => {}
-            Err(e) => {
-                error!("Failed to check room duplicate: {}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error_response(500, "failed to check room"),
-                );
-            }
-        }
-        active.stream_id = Set(stream_id);
-    }
-    if let Some(title) = req.title {
-        let title = match normalize_room_title(&title) {
-            Ok(title) => title,
-            Err(message) => return (StatusCode::BAD_REQUEST, error_response(400, message)),
-        };
-        active.title = Set(title);
-    }
-    if let Some(enabled) = req.enabled {
-        active.enabled = Set(enabled);
-    }
-    active.updated_at = Set(Utc::now().naive_utc());
-
-    match active.update(&state.db).await {
-        Ok(room) => {
-            sync_legacy_user_room_fields(&state.db, &room).await;
-            match room_response(&state.db, room).await {
-                Ok(response) => (StatusCode::OK, success_response(response)),
-                Err(response) => response,
-            }
-        }
-        Err(e) => {
-            error!("Failed to update room: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to update room"),
-            )
-        }
+    sync_legacy_user_room_fields(&state.db, &room).await;
+    match room_response(&state.db, room).await {
+        Ok(response) => (StatusCode::OK, success_response(response)),
+        Err(response) => response,
     }
 }
 
@@ -1215,63 +1095,12 @@ pub async fn stop_stream(
         return response;
     }
 
-    let room = match live_room::Entity::find()
-        .filter(live_room::Column::StreamId.eq(&stream_id))
-        .one(&state.db)
-        .await
-    {
-        Ok(Some(room)) => room,
-        Ok(None) => return (StatusCode::NOT_FOUND, error_response(404, "room not found")),
-        Err(e) => {
-            error!("Failed to find room before stopping stream: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to find room"),
-            );
-        }
-    };
-
-    let session = match live_session::Entity::find()
-        .filter(live_session::Column::StreamId.eq(&room.stream_id))
-        .filter(live_session::Column::Status.eq("active"))
-        .one(&state.db)
-        .await
-    {
-        Ok(session) => session,
-        Err(e) => {
-            error!(
-                "Failed to load active session before stopping stream: {}",
-                e
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to get live session"),
-            );
-        }
-    };
-
-    let client_id = session
-        .as_ref()
-        .map(|session| session.client_id.as_str())
-        .filter(|client_id| !client_id.is_empty())
-        .unwrap_or(&room.stream_id);
-
-    match state.srs_client.kick_client(client_id).await {
-        Ok(_) => (
-            StatusCode::OK,
-            success_response(serde_json::json!({
-                "stream_id": room.stream_id,
-                "stopped": true,
-            })),
-        ),
-        Err(e) => {
-            error!("Failed to stop stream: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response(500, "failed to stop stream"),
-            )
-        }
-    }
+    live::stop_stream(
+        State(state),
+        auth_user,
+        Json(StopStreamRequest { stream_id }),
+    )
+    .await
 }
 
 #[cfg(test)]

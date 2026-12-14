@@ -8,20 +8,22 @@ axum = { version = "0.7", features = ["multipart", "ws"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sea-orm = { version = "0.12", features = ["sqlx-postgres", "runtime-tokio-native-tls", "macros", "mock"] }
+sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-native-tls", "macros", "with-chrono"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-config = "0.14"
-jsonwebtoken = "9"
+config = "0.15"
+jsonwebtoken = { version = "9", default-features = false }
 pbkdf2 = "0.12"
 sha2 = "0.10"
 rand = "0.8"
 reqwest = { version = "0.12", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
-tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
-tower = "0.4"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 subtle = "2"
 url = "2"
 percent-encoding = "2"
+
+[dev-dependencies]
+sea-orm = { version = "1.1", default-features = false, features = ["mock"] }

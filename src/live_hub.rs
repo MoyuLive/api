@@ -46,22 +46,20 @@ impl RoomState {
     }
 
     fn remove_viewer_session(&mut self, viewer_key: &str) {
-        let remove_viewer = match self.viewer_sessions.get_mut(viewer_key) {
-            Some(sessions) if *sessions > 1 => {
-                *sessions -= 1;
-                false
+        if let Some(sessions) = self.viewer_sessions.get_mut(viewer_key) {
+            *sessions -= 1;
+            if *sessions == 0 {
+                self.viewer_sessions.remove(viewer_key);
             }
-            Some(_) => true,
-            None => false,
-        };
-
-        if remove_viewer {
-            self.viewer_sessions.remove(viewer_key);
         }
     }
 
-    fn add_viewer_session(&mut self, viewer_key: String) {
-        *self.viewer_sessions.entry(viewer_key).or_insert(0) += 1;
+    fn broadcast_viewer_change(&self, previous: usize) -> usize {
+        let count = self.viewer_count();
+        if count != previous {
+            let _ = self.events.send(RoomEvent::ViewerCount { count });
+        }
+        count
     }
 }
 
@@ -96,74 +94,57 @@ impl LiveHub {
     }
 
     pub async fn play(&self, stream_id: &str, client_id: &str, viewer_key: &str) -> usize {
-        let (count, event_sender) = {
-            let mut rooms = self.rooms.write().await;
-            let room = rooms
-                .entry(stream_id.to_string())
-                .or_insert_with(RoomState::new);
-            let previous_count = room.viewer_count();
-            let previous_viewer = room
-                .clients
-                .insert(client_id.to_string(), viewer_key.to_string());
-
-            match previous_viewer {
-                Some(previous_viewer) if previous_viewer == viewer_key => {}
-                Some(previous_viewer) => {
-                    room.remove_viewer_session(&previous_viewer);
-                    room.add_viewer_session(viewer_key.to_string());
-                }
-                None => room.add_viewer_session(viewer_key.to_string()),
+        let mut rooms = self.rooms.write().await;
+        let room = rooms
+            .entry(stream_id.to_string())
+            .or_insert_with(RoomState::new);
+        let previous_count = room.viewer_count();
+        if let Some(previous) = room
+            .clients
+            .insert(client_id.to_string(), viewer_key.to_string())
+        {
+            if previous == viewer_key {
+                return previous_count;
             }
-
-            let count = room.viewer_count();
-            let event_sender = (count != previous_count).then(|| room.events.clone());
-            (count, event_sender)
-        };
-
-        if let Some(event_sender) = event_sender {
-            let _ = event_sender.send(RoomEvent::ViewerCount { count });
+            room.remove_viewer_session(&previous);
         }
-        count
+        *room
+            .viewer_sessions
+            .entry(viewer_key.to_string())
+            .or_default() += 1;
+        room.broadcast_viewer_change(previous_count)
     }
 
     pub async fn stop(&self, stream_id: &str, client_id: &str) -> usize {
-        let Some((count, event_sender)) = ({
-            let mut rooms = self.rooms.write().await;
-            let Some(room) = rooms.get_mut(stream_id) else {
-                return 0;
-            };
-            let previous_count = room.viewer_count();
-            let Some(viewer_key) = room.clients.remove(client_id) else {
-                return previous_count;
-            };
-
-            room.remove_viewer_session(&viewer_key);
-            let count = room.viewer_count();
-            let event_sender = (count != previous_count).then(|| room.events.clone());
-            Some((count, event_sender))
-        }) else {
+        let mut rooms = self.rooms.write().await;
+        let Some(room) = rooms.get_mut(stream_id) else {
             return 0;
         };
-
-        if let Some(event_sender) = event_sender {
-            let _ = event_sender.send(RoomEvent::ViewerCount { count });
+        let previous_count = room.viewer_count();
+        let Some(viewer_key) = room.clients.remove(client_id) else {
+            return previous_count;
+        };
+        room.remove_viewer_session(&viewer_key);
+        let count = room.broadcast_viewer_change(previous_count);
+        if count == 0 && room.events.receiver_count() == 0 {
+            rooms.remove(stream_id);
         }
         count
     }
 
-    pub async fn clear_stream(&self, stream_id: &str) -> usize {
-        let event_sender = {
-            let mut rooms = self.rooms.write().await;
-            let Some(room) = rooms.get_mut(stream_id) else {
-                return 0;
-            };
-            room.clients.clear();
-            room.viewer_sessions.clear();
-            room.events.clone()
+    pub async fn clear_stream(&self, stream_id: &str) {
+        let mut rooms = self.rooms.write().await;
+        let Some(room) = rooms.get_mut(stream_id) else {
+            return;
         };
-
-        let _ = event_sender.send(RoomEvent::ViewerCount { count: 0 });
-        0
+        if room.events.receiver_count() == 0 {
+            rooms.remove(stream_id);
+            return;
+        }
+        let previous_count = room.viewer_count();
+        room.clients.clear();
+        room.viewer_sessions.clear();
+        room.broadcast_viewer_change(previous_count);
     }
 
     pub async fn subscribe(&self, stream_id: &str) -> (usize, broadcast::Receiver<RoomEvent>) {
